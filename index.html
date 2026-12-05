@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Eye – Crimson</title>
+<style>
+:root{--bg:#050203;--fg:#c9a9ad;--dim:#7a5b60;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#050203;--fg:#c9a9ad;--dim:#7a5b60}}
+:root[data-theme="dark"]{--bg:#050203;--fg:#c9a9ad;--dim:#7a5b60}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:12px/1.4 ui-monospace,Menlo,Consolas,"DejaVu Sans Mono",monospace;overflow:hidden;touch-action:none;user-select:none}
+body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px}
+canvas{max-width:100%;max-height:calc(100% - 60px);image-rendering:auto}
+#hud{color:var(--dim);text-align:center;padding:0 12px;white-space:pre-wrap}
+#hud b{color:#e0243f;font-weight:400}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<script>
+const narrow = innerWidth < 700;
+const COLS = narrow ? 100 : 168, ROWS = narrow ? 64 : 74, CW = 6, CH = 12;
+const W = COLS * CW, H = ROWS * CH, N = COLS * ROWS;
+const RAMP = " .'`,:;-~=+*ixo%#&8@";
+const CRIM = [205, 18, 42], WHITE = [238, 232, 226], INK = [10, 4, 6];
+const cv = document.getElementById('c'), hud = document.getElementById('hud');
+cv.width = W; cv.height = H;
+const ctx = cv.getContext('2d'), img = ctx.createImageData(W, H), px = img.data;
+const ss = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a + 1e-9))); return t * t * (3 - 2 * t); };
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+
+// ---- seeded noise
+function rng(s) { return () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function fbm(h, w, oct, seed) {
+  const r = rng(seed), out = new Float32Array(h * w); let amp = 1, tot = 0;
+  for (let o = 0; o < oct; o++) {
+    const n = 4 << o, g = Array.from({ length: n * n }, r);
+    for (let y = 0; y < h; y++) {
+      const fy = y / (h - 1) * (n - 1), y0 = Math.min(n - 2, fy | 0), ty = ss(0, 1, fy - y0);
+      for (let x = 0; x < w; x++) {
+        const fx = x / (w - 1) * (n - 1), x0 = Math.min(n - 2, fx | 0), tx = ss(0, 1, fx - x0);
+        const a = g[y0 * n + x0], b = g[y0 * n + x0 + 1], c = g[(y0 + 1) * n + x0], d = g[(y0 + 1) * n + x0 + 1];
+        out[y * w + x] += amp * ((a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty);
+      }
+    }
+    tot += amp; amp /= 2;
+  }
+  for (let i = 0; i < out.length; i++) out[i] /= tot;
+  return out;
+}
+const T1 = fbm(256, 256, 5, 1), T2 = fbm(256, 256, 4, 2), TF = fbm(64, 256, 3, 4), SK = fbm(ROWS, COLS, 5, 3);
+const sr = rng(9), SP = Float32Array.from({ length: N }, sr);
+const tex = (t, h, w, u, v) => t[((v - Math.floor(v)) * (h - 1) | 0) * w + ((u - Math.floor(u)) * (w - 1) | 0)];
+
+// ---- glyph atlas
+const ATL = new Uint8Array(RAMP.length * CW * CH);
+{ const c = document.createElement('canvas'); c.width = CW; c.height = CH; const g = c.getContext('2d', { willReadFrequently: true });
+  g.font = (CH - 1) + 'px Menlo,Consolas,"DejaVu Sans Mono",monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  for (let i = 1; i < RAMP.length; i++) { g.clearRect(0, 0, CW, CH); g.fillStyle = '#fff'; g.fillText(RAMP[i], CW / 2, CH / 2 + 1);
+    const d = g.getImageData(0, 0, CW, CH).data; for (let k = 0; k < CW * CH; k++) ATL[i * CW * CH + k] = Math.min(255, d[k * 4 + 3] * 1.6); } }
+
+// ---- grid geometry
+const unit = W / 2 / 1.13, GX = new Float32Array(N), GY = new Float32Array(N);
+for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) { GX[r * COLS + c] = ((c + .5) * CW - W / 2) / unit; GY[r * COLS + c] = ((r + .5) * CH - H / 2) / unit; }
+const R = 0.96, R2 = R * R;
+const lum = new Float32Array(N), cr = new Float32Array(N), cg = new Float32Array(N), cb = new Float32Array(N);
+
+function shade(t, yaw, pitch, pupilS, lid, threat) {
+  let dx = Math.sin(yaw) * Math.cos(pitch), dy = Math.sin(pitch), dz = Math.cos(yaw) * Math.cos(pitch);
+  let ax = dz, ay = 0, az = -dx; const al = Math.hypot(ax, az) || 1; ax /= al; az /= al;
+  const bx = dy * az - dz * ay, by = dz * ax - dx * az, bz = dx * ay - dy * ax;
+  const thI = 0.56, thP = thI * 0.46 * pupilS;
+  const gl = [[-0.15, -0.17, 0.035, 1], [0.11, 0.13, 0.02, .55]];
+  const Ln = Math.hypot(-.45, -.55, .7), lx = -.45 / Ln, ly = -.55 / Ln, lz = .7 / Ln;
+  for (let i = 0; i < N; i++) {
+    const x = GX[i], y = GY[i], yy = y + .04 * x;
+    const hh = .8 * lid * Math.pow(Math.max(0, 1 - (x / 1.12) ** 2), .55), up = yy < 0 ? hh : hh * .82;
+    const edge = Math.max(up - Math.abs(yy), 0), r2 = x * x + y * y;
+    const eye = Math.abs(yy) < up && r2 < R2;
+    let L = 0, r, g, b;
+    if (eye) {
+      const z = Math.sqrt(R2 - r2), nx = x / R, ny = y / R, nz = z / R;
+      const th = Math.acos(clamp(nx * dx + ny * dy + nz * dz, -1, 1)), na = nx * ax + ny * ay + nz * az, nb = nx * bx + ny * by + nz * bz;
+      const ang = Math.atan2(nb, na), tt = th / thI, tp = th / Math.max(thP, 1e-3);
+      const lam = clamp(nx * lx + ny * ly + nz * lz) * .55 + .45, rim = ss(0, .55, nz);
+      const u = na * .5 + .5, v = nb * .5 + .5;
+      const rd1 = 1 - Math.abs(tex(T1, 256, 256, u * 1.3, v * 1.3) - .5) * 2, rd2 = 1 - Math.abs(tex(T2, 256, 256, u * 2.3 + .3, v * 2.3 + .1) - .5) * 2;
+      let vein = clamp(ss(.88, .98, rd1) + .8 * ss(.91, .985, rd2)) * ss(.55, 1.5, tt);
+      vein = clamp(vein * (1 + .8 * threat) + .1 * threat * ss(.8, 1, rd1));
+      const fib = tex(TF, 64, 256, ((ang / 6.2832) % 1 + 1) % 1, clamp(tt));
+      const sp = Math.pow(.5 + .5 * Math.sin(ang * 26 + 4 * (fib - .5) + 1.5 * Math.sin(ang * 5 + tt * 6)), .8);
+      const col = ss(.3, .45, tt) * (1 - ss(.55, .75, tt));
+      const red = clamp(sp * (.55 + .6 * col) * (.4 + .9 * tt)) * (.75 + .25 * threat);
+      const limb = ss(.78, .97, tt) * (1 - ss(.995, 1.12, tt)), iM = 1 - ss(.99, 1.06, tt), pM = 1 - ss(.92, 1.05, tp);
+      r = WHITE[0]; g = WHITE[1]; b = WHITE[2]; L = .82 * lam * rim;
+      r += (CRIM[0] - r) * vein; g += (CRIM[1] - g) * vein; b += (CRIM[2] - b) * vein; L *= 1 - .3 * vein;
+      const ir = WHITE[0] + (CRIM[0] - WHITE[0]) * red, ig = WHITE[1] + (CRIM[1] - WHITE[1]) * red, ib = WHITE[2] + (CRIM[2] - WHITE[2]) * red;
+      const iL = (.7 + .25 * sp) * lam * rim * (1 - .92 * limb);
+      r += (ir - r) * iM; g += (ig - g) * iM; b += (ib - b) * iM; L = L * (1 - iM) + iL * iM;
+      r += (INK[0] - r) * limb * .9; g += (INK[1] - g) * limb * .9; b += (INK[2] - b) * limb * .9;
+      L *= 1 - pM;
+      for (const [gx, gy, gr, gi] of gl) { const px_ = dx * R * .5 + gx, py_ = dy * R * .5 + gy; // glint near pupil
+        const e = Math.exp(-(((x - (dx * R + gx)) ** 2 + (y - (dy * R + gy)) ** 2) / (gr * gr)));
+        L = Math.max(L, e * gi); r += (WHITE[0] - r) * e * .9; g += (WHITE[1] - g) * e * .9; b += (WHITE[2] - b) * e * .9; }
+      const ls = ss(0, .14, edge); L *= .25 + .75 * ls;
+      const k = .5 + .5 * ls; r = r * k + CRIM[0] * (1 - k); g = g * k + CRIM[1] * (1 - k); b = b * k + CRIM[2] * (1 - k);
+      if (edge > 0 && edge < .012) L = Math.max(L, .7);
+    } else {
+      const sk = SK[i], sp = SP[i];
+      const cy = up + .075 + .02 * Math.sin(x * 5), cres = Math.exp(-((Math.abs(yy) - cy) ** 2) / .0008) * (Math.abs(x) < 1.18 ? 1 : 0);
+      const patch = sk > .6 + .05 * Math.sin(t * .7) && sp > .18;
+      L = patch ? .62 * (.5 + .5 * sp) * (.35 + .65 * clamp(Math.abs(y) * 1.2)) : 0;
+      if (y > .18 && Math.abs(y + .62 + .55 * x) < .3 && sk > .5) L = .85 * sp;
+      L = Math.max(L, .65 * cres); if (Math.abs(yy) <= up * .98) L = 0;
+      const rr = clamp(.35 + .8 * (1 - sp) * (sk > .5 ? 1 : 0) + .7 * cres);
+      r = WHITE[0] + (CRIM[0] - WHITE[0]) * rr; g = WHITE[1] + (CRIM[1] - WHITE[1]) * rr; b = WHITE[2] + (CRIM[2] - WHITE[2]) * rr;
+    }
+    lum[i] = L; cr[i] = r; cg[i] = g; cb[i] = b;
+  }
+}
+
+function glitchPass(t, gl) {
+  const rnd = rng(Math.floor(t * 30) + 7), bands = 2 + (8 * gl | 0);
+  for (let n = 0; n < bands; n++) {
+    const r0 = rnd() * (ROWS - 3) | 0, rh = 1 + (rnd() * 3 | 0), sh = ((rnd() * 2 - 1) * (4 + 18 * gl)) | 0;
+    for (let r = r0; r < r0 + rh; r++) for (const a of [lum, cr, cg, cb]) { const row = a.slice(r * COLS, r * COLS + COLS); for (let c = 0; c < COLS; c++) a[r * COLS + c] = row[((c - sh) % COLS + COLS) % COLS]; }
+  }
+  const k = 1 + (3 * gl | 0), R0 = cr.slice(), G0 = cg.slice(), B0 = cb.slice();
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) { const i = r * COLS + c;
+    cr[i] = R0[r * COLS + (c - k + COLS) % COLS]; cg[i] = G0[r * COLS + (c + k) % COLS]; cb[i] = B0[r * COLS + (c + k) % COLS];
+    if (SP[i] > .9) { cg[i] += 60 * gl; cb[i] += 90 * gl; } if (SP[i] > .97) lum[i] = Math.min(1, lum[i] + .15 * gl); }
+}
+
+function blit() {
+  const S = CW * CH, rowStride = COLS * CW * 4;
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const i = r * COLS + c, L = clamp(lum[i]), gi = clamp(Math.round(Math.pow(L, .85) * (RAMP.length - 1) + .001), 0, RAMP.length - 1);
+    const k = clamp(.35 + L * 1.1) / 255, tr = clamp(cr[i], 0, 255) * k, tg = clamp(cg[i], 0, 255) * k, tb = clamp(cb[i], 0, 255) * k;
+    let o = r * CH * rowStride + c * CW * 4, a = gi * S;
+    for (let y = 0; y < CH; y++, o += rowStride - CW * 4) for (let x = 0; x < CW; x++, o += 4, a++) {
+      const m = ATL[a]; px[o] = Math.min(255, m * tr + 6); px[o + 1] = Math.min(255, m * tg + 1); px[o + 2] = Math.min(255, m * tb + 2); px[o + 3] = 255; }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+// ---- brain
+const B = { yaw: 0, pitch: 0, pupil: 1, lid: 1, threat: 0, blinkT: -1, nextBlink: 2.5, last: null, speed: 0, sx: 0, sy: 0 };
+const M = { x: innerWidth / 2, y: innerHeight / 2, t: -99, down: false, force: false };
+function think(dt, now, dx, dy, p, held) {
+  if (B.last) B.speed += (Math.hypot(p[0] - B.last[0], p[1] - B.last[1]) / Math.max(dt, 1e-3) - B.speed) * (1 - Math.exp(-dt * 10));
+  B.last = p;
+  const tgt = Math.max(Math.min(B.speed / 3500, 1), held ? 1 : 0);
+  B.threat += (tgt - B.threat) * (1 - Math.exp(-dt * (tgt > B.threat ? 14 : 2.2)));
+  if (Math.random() < dt * 3) { B.sx = (Math.random() - .5) * .08; B.sy = (Math.random() - .5) * .06; }
+  const ty = clamp(dx * .75 + B.sx, -.62, .62), tp = clamp(dy * .55 + B.sy, -.42, .42), f = 1 - Math.exp(-dt * (9 + 16 * B.threat));
+  B.yaw += (ty - B.yaw) * f; B.pitch += (tp - B.pitch) * f;
+  const centre = 1 - Math.min(Math.hypot(dx, dy), 1), pt = .85 + .45 * B.threat - .25 * centre + .06 * Math.sin(now * 2.1);
+  B.pupil += (pt - B.pupil) * (1 - Math.exp(-dt * 8));
+  if (B.blinkT < 0 && now > B.nextBlink) B.blinkT = 0;
+  let man = 1;
+  if (B.blinkT >= 0) { B.blinkT += dt; const q = B.blinkT / .18;
+    if (q < 1) man = Math.max(.02, Math.abs(1 - 2 * q)); else { B.blinkT = -1; B.nextBlink = now + (1.8 + Math.random() * 3.7) * (1 - .6 * B.threat); } }
+  B.lid = clamp((.88 + .22 * B.threat) * man, .02, 1.08);
+}
+
+// ---- input (works anywhere on the page, mouse or touch)
+addEventListener('pointermove', e => { M.x = e.clientX; M.y = e.clientY; M.t = performance.now() / 1000; });
+addEventListener('pointerdown', e => { M.x = e.clientX; M.y = e.clientY; M.t = performance.now() / 1000; M.down = true; });
+addEventListener('pointerup', () => M.down = false);
+addEventListener('pointercancel', () => M.down = false);
+addEventListener('keydown', e => { if (e.code === 'Space') { M.force = true; e.preventDefault(); } });
+addEventListener('keyup', e => { if (e.code === 'Space') M.force = false; });
+
+let t0 = performance.now() / 1000, prev = t0;
+function frame() {
+  const now = performance.now() / 1000, dt = Math.min(now - prev, .1), t = now - t0; prev = now;
+  let dx, dy, p;
+  if (now - M.t > 4) { dx = .75 * Math.sin(t * .45); dy = .55 * Math.sin(t * .31 + 1); p = [dx * 300, dy * 300]; }
+  else { const r = cv.getBoundingClientRect(); dx = (M.x - (r.left + r.width / 2)) / (innerWidth / 2); dy = (M.y - (r.top + r.height / 2)) / (innerHeight / 2); p = [M.x, M.y]; }
+  think(dt, t, dx, dy, p, M.down || M.force);
+  shade(t, B.yaw, B.pitch, B.pupil, B.lid, B.threat);
+  const gl = Math.pow(Math.max(0, (B.threat - .35) / .65), 1.3);
+  if (gl > 0) glitchPass(t, gl);
+  blit();
+  hud.innerHTML = `[ENGINE] Eye – Crimson :: 3D Spherical Ink ASCII (${N.toLocaleString()} glyphs)\n[MOUSE] yaw=${B.yaw.toFixed(2)} pitch=${B.pitch.toFixed(2)} pupil=${B.pupil.toFixed(2)}${B.threat > .6 ? '  <b>[OVERDRIVE]</b>' : ''}\nMove the cursor or drag a finger · press and hold or swipe fast for OVERDRIVE`;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
